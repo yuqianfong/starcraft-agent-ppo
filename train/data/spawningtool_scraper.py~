@@ -1,0 +1,228 @@
+# train/data/spawningtool_scraper.py
+import aiohttp
+import asyncio
+import logging
+import os
+from bs4 import BeautifulSoup
+from datetime import datetime
+import time
+from typing import List, Optional, Dict
+import json
+
+
+class SpawningToolScraper:
+    def __init__(self, config: dict):
+        """初始化爬蟲"""
+        self.replay_dir = config.get('replay_dir', 'replays')
+        self.max_pages = config.get('max_pages', 5)
+        self.delay = config.get('delay', 2)
+        self.matchups = config.get('matchups', ['TvT', 'TvP', 'TvZ'])
+        self.pro_only = config.get('pro_only', True)
+
+        self.base_url = "https://spawningtool.com"
+        self.headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.5",
+            "Accept-Encoding": "gzip, deflate, br",
+            "Connection": "keep-alive",
+            "Upgrade-Insecure-Requests": "1",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+            "Sec-Fetch-User": "?1",
+            "Cache-Control": "max-age=0"
+        }
+
+        # 創建必要的目錄
+        os.makedirs(self.replay_dir, exist_ok=True)
+        os.makedirs(os.path.join(self.replay_dir, 'metadata'), exist_ok=True)
+        os.makedirs(os.path.join(self.replay_dir, 'debug'), exist_ok=True)
+
+        # 初始化計數器和統計
+        self.download_count = 0
+        self.stats = {
+            'total_found': 0,
+            'total_downloaded': 0,
+            'failed_downloads': 0,
+            'by_matchup': {}
+        }
+
+    async def start_scraping(self):
+        """開始爬取"""
+        logging.info("開始從 Spawning Tool 爬取重播...")
+
+        try:
+            async with aiohttp.ClientSession(headers=self.headers) as session:
+                for matchup in self.matchups:
+                    logging.info(f"爬取 {matchup} 對戰組合...")
+                    self.stats['by_matchup'][matchup] = 0
+                    await self._scrape_matchup(session, matchup)
+
+            # 保存爬取統計
+            self._save_stats()
+            logging.info(f"爬取完成. 總計下載: {self.stats['total_downloaded']} 個重播")
+
+        except Exception as e:
+            logging.error(f"爬取過程發生錯誤: {str(e)}")
+
+    async def _scrape_matchup(self, session: aiohttp.ClientSession, matchup: str):
+        """爬取特定對戰組合的重播"""
+        for page in range(1, self.max_pages + 1):
+            try:
+                # 修改 URL 和參數結構
+                base_url = f"{self.base_url}/replays/"
+
+                # 構建查詢參數
+                params = {
+                    'GameType': 'SOLO',
+                    'race': matchup[:1],  # 第一個種族 (T)
+                    'vs': matchup[1:],  # 對手種族 (P/Z)
+                }
+
+                if page > 1:
+                    params['page'] = str(page)
+
+                if self.pro_only:
+                    params['filter'] = 'pro'
+
+                logging.info(f"請求URL: {base_url}?{'&'.join(f'{k}={v}' for k, v in params.items())}")
+
+                async with session.get(base_url, params=params) as response:
+                    if response.status == 200:
+                        html = await response.text()
+
+                        # 保存頁面內容以便偵錯
+                        debug_file = os.path.join(self.replay_dir, 'debug', f"page_{matchup}_{page}.html")
+                        with open(debug_file, "w", encoding="utf-8") as f:
+                            f.write(html)
+
+                        replay_links = self._extract_replay_links(html)
+                        logging.info(f"在頁面 {page} 中找到 {len(replay_links)} 個重播連結")
+
+                        self.stats['total_found'] += len(replay_links)
+
+                        # 處理每個重播
+                        for link in replay_links:
+                            await self._process_replay(session, link, matchup)
+                            await asyncio.sleep(self.delay)
+                    else:
+                        logging.warning(f"獲取頁面 {page} 失敗: {response.status}")
+                        logging.warning(f"Response headers: {response.headers}")
+                        resp_text = await response.text()
+                        logging.warning(f"Response text: {resp_text[:500]}...")
+
+                # 頁面間延遲
+                await asyncio.sleep(self.delay * 2)
+
+            except Exception as e:
+                logging.error(f"處理頁面 {page} 時發生錯誤: {str(e)}")
+                continue
+
+    def _extract_replay_links(self, html: str) -> List[str]:
+        """從列表頁面提取重播連結"""
+        links = []
+        try:
+            soup = BeautifulSoup(html, 'html.parser')
+
+            # 查找所有重播連結
+            # 方法1: 通過表格行
+            for row in soup.find_all('tr'):
+                if 'replay-' in row.get('class', []):
+                    link = row.find('a', href=True)
+                    if link and '/replays/' in link['href']:
+                        full_link = link['href'] if link['href'].startswith(
+                            'http') else f"{self.base_url}{link['href']}"
+                        links.append(full_link)
+
+            # 方法2: 直接搜索符合條件的連結
+            if not links:
+                for link in soup.find_all('a', href=True):
+                    href = link['href']
+                    if '/replays/' in href and href.count('/') >= 3:
+                        full_link = href if href.startswith('http') else f"{self.base_url}{href}"
+                        if full_link not in links:
+                            links.append(full_link)
+
+            if not links:
+                logging.warning("找不到任何重播連結")
+                # 保存完整頁面內容以便調試
+                debug_file = os.path.join(self.replay_dir, 'debug',
+                                          f"no_links_page_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html")
+                with open(debug_file, "w", encoding="utf-8") as f:
+                    f.write(html)
+
+        except Exception as e:
+            logging.error(f"提取重播連結時發生錯誤: {str(e)}")
+
+        return list(set(links))  # 移除重複連結
+
+    async def _process_replay(self, session: aiohttp.ClientSession, url: str, matchup: str):
+        """處理單個重播頁面"""
+        max_retries = 3
+        for retry in range(max_retries):
+            try:
+                async with session.get(url) as response:
+                    if response.status == 200:
+                        html = await response.text()
+
+                        # 保存重播頁面以便調試
+                        replay_id = url.split('/')[-1]
+                        debug_file = os.path.join(self.replay_dir, 'debug', f"replay_{replay_id}.html")
+                        with open(debug_file, "w", encoding="utf-8") as f:
+                            f.write(html)
+
+                        download_link = self._extract_download_link(html)
+
+                        if download_link:
+                            logging.info(f"找到下載連結: {download_link}")
+
+                            # 提取重播信息
+                            replay_info = self._extract_replay_info(html)
+                            replay_info['matchup'] = matchup
+                            replay_info['source_url'] = url
+
+                            # 如果符合要求則下載
+                            if self._check_replay_quality(replay_info):
+                                success = await self._download_replay(session, download_link, replay_info)
+                                if success:
+                                    self.stats['total_downloaded'] += 1
+                                    self.stats['by_matchup'][matchup] += 1
+                                    return
+                        else:
+                            if retry == max_retries - 1:
+                                logging.warning(f"無法找到下載連結: {url}")
+
+                    await asyncio.sleep(self.delay * (retry + 1))
+
+            except Exception as e:
+                if retry == max_retries - 1:
+                    logging.error(f"處理重播頁面失敗 {url}: {str(e)}")
+                else:
+                    logging.warning(f"重試處理重播頁面 {retry + 1}/{max_retries}")
+                    await asyncio.sleep(self.delay * (retry + 1))
+
+    def _extract_download_link(self, html: str) -> Optional[str]:
+        """提取下載連結"""
+        try:
+            soup = BeautifulSoup(html, 'html.parser')
+
+            # 方法1: 通過特定類別查找
+            download_btn = soup.find('a', class_=['btn-download', 'download-replay-button'])
+            if download_btn and 'href' in download_btn.attrs:
+                href = download_btn['href']
+                return href if href.startswith('http') else f"{self.base_url}{href}"
+
+            # 方法2: 通過文字內容查找
+            download_links = soup.find_all('a', href=True, text=lambda t: t and 'Download Replay' in t)
+            if download_links:
+                href = download_links[0]['href']
+                return href if href.startswith('http') else f"{self.base_url}{href}"
+
+            # 記錄無法找到下載連結的情況
+            logging.warning("在頁面中找不到下載連結")
+
+        except Exception as e:
+            logging.error(f"提取下載連結失敗: {str(e)}")
+
+        return None

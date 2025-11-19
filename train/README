@@ -1,0 +1,95 @@
+# AlphaStar Training Implementation
+
+這是一個基於 AlphaStar 架構的星海爭霸 II AI 訓練實現。
+
+## 功能特點
+
+- 完整的 AlphaStar 網絡架構實現
+- 支援多模態輸入處理（標量、實體、空間特徵）
+- 內建訓練數據記錄和視覺化
+- 完整的錯誤處理和日誌記錄
+- 支援檢查點保存和加載
+
+## 安裝
+
+1. 安裝依賴：
+```bash
+pip install -r requirements.txt
+```
+
+2. 安裝套件：
+```bash
+pip install -e .
+```
+
+## 使用方法
+
+1. 開始訓練：
+```bash
+python -m alphastartrain.main
+```
+
+2. 查看訓練日誌：
+```bash
+tail -f sc2_training.log
+```
+
+3. 查看訓練結果：
+訓練數據和圖表保存在 `training_logs` 目錄下。
+
+## 目錄結構
+
+```
+alphastartrain/
+├── configs/         # 配置文件
+├── environment/     # 環境相關
+├── models/         # 模型定義
+├── agents/         # 代理實現
+└── utils/          # 工具函數
+```
+
+## 配置
+
+可以在 `configs` 目錄下修改：
+- `model_config.py`: 模型相關配置
+- `env_config.py`: 環境相關配置
+
+## 監控指標
+
+支援追踪的指標包括：
+- 每回合獎勵
+- 動作分布
+- 資源收集情況
+- 單位統計
+- 勝率
+
+## 開發指南
+
+1. 代碼風格：
+   - 使用 Black 格式化
+   - 遵循 PEP 8 規範
+   - 使用類型提示
+
+2. 測試：
+```bash
+pytest tests/
+```
+
+## License
+
+MIT License
+
+## 貢獻指南
+
+1. Fork 專案
+2. 創建特性分支
+3. 提交變更
+4. 發起 Pull Request
+
+## 常見問題
+
+### Q: 如何調整模型參數？
+A: 在 `configs/model_config.py` 中修改相關參數。
+
+### Q: 如何使用自定義地圖？
+A: 在 `configs/env_config.py` 中修改 `map_name`。

@@ -1,0 +1,171 @@
+import torch
+import logging
+import numpy as np
+from typing import Dict, Tuple, Any
+from pysc2.lib import units
+
+
+class TechProgressionEvaluator:
+    def __init__(self, device: torch.device):
+        self.device = device
+        # 定義建築 ID 常量
+        self.COMMAND_CENTER = 18
+        self.BARRACKS = 21
+        self.FACTORY = 27
+        self.STARPORT = 28
+        self.ENGINEERING_BAY = 22
+
+        # 設置日誌級別
+        logging.getLogger().setLevel(logging.DEBUG)
+
+    def _analyze_tensor(self, tensor: torch.Tensor, name: str) -> None:
+        """分析張量的詳細資訊"""
+        try:
+            logging.info(f"\n=== {name} 張量分析 ===")
+            logging.info(f"形狀: {tensor.shape}")
+            logging.info(f"類型: {tensor.dtype}")
+            logging.info(f"設備: {tensor.device}")
+            logging.info(f"非零元素數量: {torch.count_nonzero(tensor).item()}")
+            logging.info(f"唯一值: {torch.unique(tensor).cpu().numpy().tolist()}")
+            logging.info(f"最小值: {tensor.min().item()}")
+            logging.info(f"最大值: {tensor.max().item()}")
+
+            # 如果是3D張量，分析第一個維度
+            if len(tensor.shape) == 3:
+                logging.info(
+                    f"第一個非零單位的完整資料: {tensor[torch.any(tensor != 0, dim=2)][0].cpu().numpy().tolist() if tensor.size(0) > 0 else '無'}")
+        except Exception as e:
+            logging.error(f"分析張量時發生錯誤: {str(e)}")
+
+    def _check_unit_type_with_debug(self, unit_tensor: torch.Tensor, unit_id: int, building_name: str) -> Tuple[
+        torch.Tensor, bool]:
+        """檢查特定單位類型並輸出偵錯資訊"""
+        try:
+            unit_tensor = unit_tensor.to(self.device)
+
+            logging.info(f"\n檢查 {building_name} (ID: {unit_id}):")
+            self._analyze_tensor(unit_tensor, f"{building_name}的單位張量")
+
+            # 檢查單位類型
+            match = (unit_tensor == unit_id).float()
+            has_building = torch.any(match).item()
+
+            logging.info(f"檢測結果: {'找到' if has_building else '未找到'} {building_name}")
+            if has_building:
+                locations = torch.where(match == 1)
+                logging.info(f"{building_name} 位置: {list(zip(*[loc.cpu().tolist() for loc in locations]))}")
+
+            return match, has_building
+
+        except Exception as e:
+            logging.error(f"檢查 {building_name} 時發生錯誤: {str(e)}")
+            return torch.zeros_like(unit_tensor), False
+
+    def evaluate(self, states: Dict) -> float:
+        """評估科技發展進程"""
+        try:
+            logging.info("\n====== 開始科技發展評估 ======")
+            logging.info(f"輸入狀態鍵: {states.keys()}")
+
+            if 'entity' not in states:
+                logging.error("找不到實體資料")
+                return 0.0
+
+            units = states['entity']
+            time_factor = states.get('time', 0) / 1000.0
+
+            # 詳細分析輸入資料
+            self._analyze_tensor(units, "完整單位資料")
+            logging.info(f"遊戲時間: {time_factor:.2f} 分鐘")
+
+            # 檢查張量內容是否正確
+            if torch.isnan(units).any():
+                logging.error("單位資料包含 NaN 值")
+                return 0.0
+
+            if torch.isinf(units).any():
+                logging.error("單位資料包含無限值")
+                return 0.0
+
+            # 提取第一個維度的單位類型資料
+            unit_types = units[:, :, 0]
+            logging.info(f"單位類型唯一值: {torch.unique(unit_types).cpu().numpy().tolist()}")
+
+            # 檢查基礎建築
+            _, has_command_center = self._check_unit_type_with_debug(
+                unit_types, self.COMMAND_CENTER, "指揮中心")
+            _, has_barracks = self._check_unit_type_with_debug(
+                unit_types, self.BARRACKS, "兵營")
+            _, has_factory = self._check_unit_type_with_debug(
+                unit_types, self.FACTORY, "工廠")
+            _, has_starport = self._check_unit_type_with_debug(
+                unit_types, self.STARPORT, "星港")
+            _, has_engineering_bay = self._check_unit_type_with_debug(
+                unit_types, self.ENGINEERING_BAY, "工程灣")
+
+            # 計算分數
+            base_score = 0.0
+            score_details = []
+
+            # 指揮中心評分
+            if has_command_center:
+                base_score += 0.2
+                score_details.append("指揮中心: +0.2")
+
+            # 根據遊戲時間段評分
+            if time_factor < 5:  # 0-5分鐘
+                if has_barracks:
+                    base_score += 0.3
+                    score_details.append("早期兵營: +0.3")
+
+            elif time_factor < 8:  # 5-8分鐘
+                if has_barracks:
+                    base_score += 0.2
+                    score_details.append("中期兵營: +0.2")
+                if has_factory:
+                    base_score += 0.2
+                    score_details.append("中期工廠: +0.2")
+                if has_engineering_bay:
+                    base_score += 0.1
+                    score_details.append("中期工程灣: +0.1")
+
+            else:  # 8分鐘以後
+                if has_barracks:
+                    base_score += 0.15
+                    score_details.append("後期兵營: +0.15")
+                if has_factory:
+                    base_score += 0.15
+                    score_details.append("後期工廠: +0.15")
+                if has_starport:
+                    base_score += 0.15
+                    score_details.append("後期星港: +0.15")
+                if has_engineering_bay:
+                    base_score += 0.15
+                    score_details.append("後期工程灣: +0.15")
+
+            # 建築多樣性獎勵
+            building_count = sum([
+                has_command_center,
+                has_barracks,
+                has_factory,
+                has_starport,
+                has_engineering_bay
+            ])
+
+            diversity_bonus = building_count * 0.1
+            base_score += diversity_bonus
+            score_details.append(f"建築多樣性 ({building_count} 建築): +{diversity_bonus:.2f}")
+
+            # 輸出詳細評分過程
+            logging.info("\n=== 評分詳情 ===")
+            for detail in score_details:
+                logging.info(detail)
+            logging.info(f"最終得分: {base_score:.2f}")
+
+            return min(base_score, 1.0)
+
+        except Exception as e:
+            logging.error(f"評估科技發展時發生錯誤: {str(e)}")
+            import traceback
+            logging.error(traceback.format_exc())
+            return 0.0
